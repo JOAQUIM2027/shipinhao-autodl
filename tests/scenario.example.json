@@ -1,0 +1,16 @@
+{
+  "available": true,
+  "accounts": [
+    {"username": "wxa@finder", "nickname": "测试商业号", "followed": true},
+    {"username": "wxb@finder", "nickname": "测试美食号", "followed": true}
+  ],
+  "feeds": {
+    "wxa@finder": [
+      {"id": "oid1002", "nid": "nid1002", "title": "第二条：三秒钟决定用户划不划走", "ct": 1766900000},
+      {"id": "oid1001", "nid": "nid1001", "title": "第一条：为什么你的开头留不住人", "ct": 1766800000}
+    ],
+    "wxb@finder": []
+  },
+  "replays": {},
+  "fail_oids": []
+}
