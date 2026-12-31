@@ -781,6 +781,7 @@ def cmd_backend(args) -> int:
     if action == "start":
         if api_alive(args.api_base):
             return emit(args, f"后端已在运行：{args.api_base}", {"ok": True, "already_running": True})
+        stale_note = _clear_stale_pid(home)
         cfg = home / ("config.safe.yaml" if args.safe else "config.yaml")
         log_path = home / "logs" / "backend.log"
         cmd = [str(exe), "server", "-c", str(cfg), "--workdir", str(home / "workdir"), "--enable-log"]
@@ -796,6 +797,8 @@ def cmd_backend(args) -> int:
         tail = _tail(log_path, 12) if not ok else ""
         mode = "安全模式（不启用代理，仅 API/MCP）" if args.safe else "完整模式（启用本地代理，首次运行会安装根证书并设置系统代理）"
         msg = (f"后端已启动：{args.api_base}（{mode}）\n日志：{log_path}" if ok else f"后端启动失败或超时（{args.wait}s）。日志末尾：\n{tail}")
+        if stale_note:
+            msg += "\n" + stale_note
         if not args.safe and not ok:
             msg += "\n提示：完整模式需要管理员权限安装根证书。请右键以管理员身份打开终端后再试，或先 `backend start --safe` 验证 API。"
         return emit(args, msg, {"ok": ok, "api_base": args.api_base, "mode": "safe" if args.safe else "full", "log": str(log_path)}, EXIT_OK if ok else EXIT_ENV)
@@ -809,8 +812,41 @@ def cmd_backend(args) -> int:
         while time.time() < deadline and api_alive(args.api_base):
             time.sleep(0.4)
         stopped = not api_alive(args.api_base)
-        return emit(args, "后端已停止" if stopped else "后端仍在运行，请查看日志或手动结束进程", {"ok": stopped}, EXIT_OK if stopped else EXIT_ENV)
+        stale_note = _clear_stale_pid(home) if stopped else ""
+        msg = ("后端已停止" + ("；" + stale_note if stale_note else "")) if stopped else "后端仍在运行，请查看日志或手动结束进程"
+        return emit(args, msg, {"ok": stopped}, EXIT_OK if stopped else EXIT_ENV)
     return emit(args, "未知 backend 子命令", {"ok": False}, EXIT_USAGE)
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, timeout=8).stdout
+            return str(pid).encode() in out
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _clear_stale_pid(home: Path) -> str:
+    """上游 `server stop` 可能留下已失效的 workdir/wx_video_download.pid，导致下次 server 拒绝启动（服务器已在运行）。"""
+    pid_file = home / "workdir" / "wx_video_download.pid"
+    if not pid_file.exists():
+        return ""
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
+    except Exception:
+        pid = 0
+    if pid and _pid_alive(pid):
+        return ""
+    try:
+        pid_file.unlink()
+        return f"已清理残留 pid 文件（PID {pid} 已不存在）"
+    except Exception:
+        return ""
 
 
 def _tail(path: Path, n: int) -> str:
