@@ -10,6 +10,8 @@
 | 一次性导入当前微信关注的视频号 | `autodl.py watch import-followed --top 20` |
 | 首次接入不下载历史，只记基线 | `autodl.py baseline` |
 | 检查新作品并自动下载 | `autodl.py run`（`--dry-run` 先预览） |
+| 定时无人值守下载（自愈后端/代理/等页面/等完成/写日志） | `autodl.py auto`（见 SKILL.md「定时自动化」） |
+| 系统代理查看/切换/恢复 | `autodl.py proxy show` / `on` / `off` |
 | 回填某账号历史（限条数） | `autodl.py run --include-existing --limit-per-account 5` |
 | 查看下载进度 | `autodl.py tasks` |
 | 环境自检 | `autodl.py doctor` / `autodl.py status` |

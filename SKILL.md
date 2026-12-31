@@ -82,15 +82,36 @@ python scripts/autodl.py tasks --limit 20    # 看下载任务状态
 4. 逐条调 `download_wxchannels_video`（传 `oid` + `nid`，`existing_action=skip`），记录任务 id；失败写 `attempts` 和错误，下次重试。
 5. `--dry-run` 只列表不建任务。
 
-### 4. 定时自动化
+### 4. 定时自动化（无人值守）
 
-用 WorkBuddy 的定时任务（automation）在工作时间每隔一段时间跑一次 `run`，例如：
+用 WorkBuddy 的定时任务（automation）定时跑 `auto`。它把「自愈 + 下载 + 等完成 + 写日志」合成一条命令：
 
 ```bash
-python ~/.workbuddy/skills/shipinhao-autodl/scripts/autodl.py run --json
+python ~/.workbuddy/skills/shipinhao-autodl/scripts/autodl.py auto --pages 2 --limit-per-account 5 --wait-page 90 --wait-tasks 420 --json
+python ~/.workbuddy/skills/shipinhao-autodl/scripts/autodl.py auto --limit-per-account 1 --wait-tasks 120   # 手动冒烟（真实下载）
+python ~/.workbuddy/skills/shipinhao-autodl/scripts/autodl.py auto --dry-run                                 # 只看不下
 ```
 
-前提：那时电脑端微信在线且后端在跑（可在自动化提示词里先跑 `status`，后端没起就 `backend start`，页面没连就跳过并说明原因）。
+`auto` 每一步都会留痕（`--json` 的 `steps` 与 `lines`）：
+
+1. **后端**：本地 API 不通时用安全配置 `config.safe.yaml` 自动拉起（`start_backend`，已运行的进程不会被打断）。
+2. **系统代理**（Windows WinINET）：不是 `127.0.0.1:2023` 时自动写入并通知生效；首次改写前把用户原代理备份到 `~/.shipinhao-autodl/proxy_backup.json`。`--no-proxy` 可跳过。
+3. **等视频号页面**：最多 `--wait-page` 秒（默认 90）；若微信没在运行，自动拉起 `Weixin.exe / WeChat.exe` 再等一轮（`--no-wake-wechat` 可关）。仍未连接 → 退出码 3，不假装成功。
+4. **下载**：等价于 `run --pages 2 --limit-per-account 5`（已存在文件会被后端跳过并如实标注）。
+5. **等任务**：轮询 `get_download_tasks` 直到新建任务进入终态（5 完成 / 6 失败 / 7 取消）或超时 `--wait-tasks`（默认 420 秒）。**只有状态 5 才在汇报里写「已完成」**。
+6. **写日志**：每次运行追加一行 JSON 到 `~/.shipinhao-autodl/logs/cron.log`，并覆盖 `logs/last_auto.json`（含 `ok / exit / error / steps / lines / summary / tasks`）。
+
+实测（2026-12-31）：停掉后端后直接跑 `auto`，16 秒内自动拉起后端并等到微信视频号页面重连；隔离状态模拟 1 条新作品，成功建任务 #17 并等到状态 5。
+
+系统代理的日常切换（不依赖定时任务）：
+
+```bash
+python scripts/autodl.py proxy show   # 当前系统代理 + 自动切换前的备份
+python scripts/autodl.py proxy on     # 指向 127.0.0.1:2023（自动备份原设置）
+python scripts/autodl.py proxy off    # 恢复 proxy_backup.json 里的原设置（如 127.0.0.1:7897）
+```
+
+注意：`auto` 依赖电脑端微信在线；若定时点微信没开且自动拉起后仍未登录/未打开视频号页，`auto` 会以退出码 3 结束并在汇报里提示用户手动打开一次。
 
 ## 退出码（脚本与自动化按此判断）
 

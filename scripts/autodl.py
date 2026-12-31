@@ -779,29 +779,8 @@ def cmd_backend(args) -> int:
     if not exe:
         return emit(args, "未找到 wx_video_download，先运行: autodl.py backend install", {"ok": False, "error": "backend_missing"}, EXIT_ENV)
     if action == "start":
-        if api_alive(args.api_base):
-            return emit(args, f"后端已在运行：{args.api_base}", {"ok": True, "already_running": True})
-        stale_note = _clear_stale_pid(home)
-        cfg = home / ("config.safe.yaml" if args.safe else "config.yaml")
-        log_path = home / "logs" / "backend.log"
-        cmd = [str(exe), "server", "-c", str(cfg), "--workdir", str(home / "workdir"), "--enable-log"]
-        env = dict(os.environ)
-        env.setdefault("WX_ENABLE_LOG", "1")
-        kwargs: dict = {"cwd": str(exe.parent), "stdin": subprocess.DEVNULL, "stdout": open(log_path, "ab"), "stderr": subprocess.STDOUT, "env": env}
-        if os.name == "nt":
-            kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        else:
-            kwargs["start_new_session"] = True
-        subprocess.Popen(cmd, **kwargs)
-        ok = wait_api(args.api_base, args.wait)
-        tail = _tail(log_path, 12) if not ok else ""
-        mode = "安全模式（不启用代理，仅 API/MCP）" if args.safe else "完整模式（启用本地代理，首次运行会安装根证书并设置系统代理）"
-        msg = (f"后端已启动：{args.api_base}（{mode}）\n日志：{log_path}" if ok else f"后端启动失败或超时（{args.wait}s）。日志末尾：\n{tail}")
-        if stale_note:
-            msg += "\n" + stale_note
-        if not args.safe and not ok:
-            msg += "\n提示：完整模式需要管理员权限安装根证书。请右键以管理员身份打开终端后再试，或先 `backend start --safe` 验证 API。"
-        return emit(args, msg, {"ok": ok, "api_base": args.api_base, "mode": "safe" if args.safe else "full", "log": str(log_path)}, EXIT_OK if ok else EXIT_ENV)
+        ok, msg, payload = start_backend(home, args.api_base, args.safe, args.wait)
+        return emit(args, msg, payload, EXIT_OK if ok else EXIT_ENV)
     if action == "stop":
         cfg = home / "config.yaml"
         try:
@@ -927,6 +906,413 @@ def backend_install(args, home: Path) -> int:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+# --------------------------------------------------------------------------- backend launcher (shared)
+def start_backend(home: Path, api_base: str, safe: bool, wait: float) -> tuple[bool, str, dict]:
+    """启动后端 server 进程（已运行则直接返回）。返回 (ok, message, payload)。"""
+    exe = find_backend(home)
+    if api_alive(api_base):
+        return True, f"后端已在运行：{api_base}", {"ok": True, "api_base": api_base, "already_running": True}
+    if not exe:
+        return False, "未找到 wx_video_download，先运行: autodl.py backend install", {"ok": False, "error": "backend_missing", "api_base": api_base}
+    stale_note = _clear_stale_pid(home)
+    cfg = home / ("config.safe.yaml" if safe else "config.yaml")
+    log_path = home / "logs" / "backend.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(exe), "server", "-c", str(cfg), "--workdir", str(home / "workdir"), "--enable-log"]
+    env = dict(os.environ)
+    env.setdefault("WX_ENABLE_LOG", "1")
+    kwargs: dict = {"cwd": str(exe.parent), "stdin": subprocess.DEVNULL, "stdout": open(log_path, "ab"), "stderr": subprocess.STDOUT, "env": env}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+    ok = wait_api(api_base, wait)
+    tail = _tail(log_path, 12) if not ok else ""
+    mode = "安全模式（不启用代理，仅 API/MCP）" if safe else "完整模式（启用本地代理，首次运行会安装根证书并设置系统代理）"
+    msg = (f"后端已启动：{api_base}（{mode}）\n日志：{log_path}" if ok else f"后端启动失败或超时（{wait}s）。日志末尾：\n{tail}")
+    if stale_note:
+        msg += "\n" + stale_note
+    if not safe and not ok:
+        msg += "\n提示：完整模式需要管理员权限安装根证书。请右键以管理员身份打开终端后再试，或先 `backend start --safe` 验证 API。"
+    return ok, msg, {"ok": ok, "api_base": api_base, "mode": "safe" if safe else "full", "log": str(log_path)}
+
+
+# --------------------------------------------------------------------------- system proxy (Windows WinINET)
+_INET_SETTINGS = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+DEFAULT_LOCAL_PROXY_PORT = 2023
+
+
+def system_proxy_get() -> dict:
+    """读取当前系统代理（仅 Windows 的 WinINET 设置；其他平台返回 supported=False）。"""
+    if os.name != "nt":
+        return {"supported": False}
+    import winreg
+    out = {"supported": True, "enable": 0, "server": "", "override": ""}
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INET_SETTINGS, 0, winreg.KEY_READ)
+    try:
+        for name, field in (("ProxyEnable", "enable"), ("ProxyServer", "server"), ("ProxyOverride", "override")):
+            try:
+                out[field] = winreg.QueryValueEx(key, name)[0]
+            except FileNotFoundError:
+                pass
+    finally:
+        winreg.CloseKey(key)
+    try:
+        out["enable"] = int(out["enable"] or 0)
+    except Exception:
+        out["enable"] = 0
+    out["server"] = str(out["server"] or "")
+    out["override"] = str(out["override"] or "")
+    return out
+
+
+def _wininet_refresh() -> None:
+    """通知 WinINET 系统代理已变更，避免设置写入注册表后不立即生效。"""
+    try:
+        import ctypes
+        wininet = ctypes.windll.Wininet
+        wininet.InternetSetOptionW(0, 39, 0, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
+        wininet.InternetSetOptionW(0, 37, 0, 0)  # INTERNET_OPTION_REFRESH
+    except Exception:
+        pass
+
+
+def system_proxy_set(enable: int, server: str | None = None, override: str | None = None) -> bool:
+    """写入系统代理。server/override 为 None 时不改对应项。"""
+    if os.name != "nt":
+        return False
+    import winreg
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _INET_SETTINGS, 0, winreg.KEY_SET_VALUE)
+    try:
+        winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, int(enable))
+        if server is not None:
+            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, str(server))
+        if override is not None:
+            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, str(override))
+    finally:
+        winreg.CloseKey(key)
+    _wininet_refresh()
+    return True
+
+
+def ensure_local_proxy(home: Path, port: int = DEFAULT_LOCAL_PROXY_PORT) -> tuple[bool, str]:
+    """确保系统代理指向后端本地代理（127.0.0.1:2023）。首次改写前把用户原设置备份到 proxy_backup.json。"""
+    target = f"127.0.0.1:{port}"
+    cur = system_proxy_get()
+    if not cur.get("supported"):
+        return True, "非 Windows 系统，跳过系统代理设置"
+    if cur["enable"] == 1 and cur["server"] == target:
+        return True, f"系统代理已是 {target}"
+    backup = home / "proxy_backup.json"
+    if not backup.exists():
+        save_json(backup, {"enable": cur["enable"], "server": cur["server"], "override": cur["override"], "saved_at": now_iso()})
+    try:
+        system_proxy_set(1, target, cur["override"])
+    except Exception as exc:
+        return False, f"写入系统代理失败（可能缺少权限）：{exc}"
+    now = system_proxy_get()
+    if now["enable"] == 1 and now["server"] == target:
+        return True, f"系统代理已从 {cur['server'] or '未设置'} 切到 {target}（原设置已备份到 {backup}）"
+    return False, f"系统代理写入后未生效（当前 {now['enable']}/{now['server']}）"
+
+
+def cmd_proxy(args) -> int:
+    home = get_home()
+    ensure_home(home)
+    action = args.proxy_action
+    if action == "show":
+        cur = system_proxy_get()
+        if not cur.get("supported"):
+            return emit(args, "非 Windows 系统，无 WinINET 系统代理。", cur)
+        backup = load_json(home / "proxy_backup.json", None)
+        human = f"系统代理：{'开启' if cur['enable'] == 1 else '关闭'}，服务器 {cur['server'] or '（空）'}\n" + (f"备份（自动切换前的原设置）：{'开启' if backup.get('enable') == 1 else '关闭'}，{backup.get('server') or '（空）'}" if backup else "备份：无")
+        return emit(args, human, {"ok": True, **cur, "backup": backup})
+    if action == "on":
+        ok, msg = ensure_local_proxy(home)
+        return emit(args, msg, {"ok": ok, "message": msg}, EXIT_OK if ok else EXIT_ENV)
+    if action == "off":
+        cur = system_proxy_get()
+        backup = load_json(home / "proxy_backup.json", None)
+        if not cur.get("supported"):
+            return emit(args, "非 Windows 系统，无需恢复。", {"ok": True})
+        try:
+            if backup:
+                system_proxy_set(1 if backup.get("enable") == 1 else 0, backup.get("server") or "", backup.get("override") or cur.get("override", ""))
+                msg = f"已恢复到自动切换前的系统代理：{'开启' if backup.get('enable') == 1 else '关闭'}，{backup.get('server') or '（空）'}"
+            else:
+                system_proxy_set(0, None, cur.get("override", ""))
+                msg = "没有备份文件，已把系统代理关闭（不再指向本地抓包端口）"
+        except Exception as exc:
+            return emit(args, f"恢复系统代理失败：{exc}", {"ok": False, "error": str(exc)}, EXIT_ENV)
+        now = system_proxy_get()
+        return emit(args, msg + f"（当前：{'开启' if now['enable'] == 1 else '关闭'}，{now['server'] or '（空）'}）", {"ok": True, "proxy": now})
+    return emit(args, "未知 proxy 子命令", {"ok": False}, EXIT_USAGE)
+
+
+# --------------------------------------------------------------------------- commands: auto (unattended scheduled entry)
+def _run_json(argv: list[str], timeout: float = 900) -> tuple[int, dict | None, str]:
+    """以子进程调用 autodl.py 自身（--json），返回 (退出码, 解析后的 JSON, 原始输出)。"""
+    try:
+        proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--json", *argv], capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return EXIT_ENV, None, "子命令超时"
+    raw = (proc.stdout or b"").decode("utf-8", "replace").strip()
+    try:
+        return proc.returncode, json.loads(raw), raw
+    except Exception:
+        return proc.returncode, None, raw + "\n" + (proc.stderr or b"").decode("utf-8", "replace").strip()
+
+
+def _append_auto_log(home: Path, rec: dict) -> None:
+    log = home / "logs" / "cron.log"
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + chr(10))
+    except Exception:
+        pass
+    save_json(home / "logs" / "last_auto.json", rec)
+
+
+_TASK_STATUS = {0: "等待", 1: "准备", 2: "下载中", 3: "暂停", 4: "合并", 5: "完成", 6: "失败", 7: "取消"}
+
+
+def _extract_tasks(data) -> list[dict]:
+    if isinstance(data, dict):
+        for key in ("list", "items", "tasks", "rows", "records"):
+            if isinstance(data.get(key), list):
+                return data[key]
+        return []
+    return data if isinstance(data, list) else []
+
+
+def _wechat_running() -> bool:
+    """电脑端微信（4.x 进程名 Weixin.exe / 3.x 为 WeChat.exe）是否在运行。"""
+    if os.name != "nt":
+        return False
+    for image in ("Weixin.exe", "WeChat.exe"):
+        try:
+            out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {image}", "/NH"], capture_output=True, timeout=8).stdout.decode("utf-8", "replace")
+        except Exception:
+            out = ""
+        if image.lower() in out.lower():
+            return True
+    return False
+
+
+def _wechat_exe_candidates() -> list[Path]:
+    bases = [os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"), "D:\\Program Files", "C:\\Program Files", "D:\\", "C:\\"]
+    out: list[Path] = []
+    for base in bases:
+        if not base:
+            continue
+        for sub in ("Weixin\\Weixin.exe", "Tencent\\Weixin\\Weixin.exe", "WeChat\\WeChat.exe", "Tencent\\WeChat\\WeChat.exe"):
+            p = Path(base) / sub
+            if p.is_file() and p not in out:
+                out.append(p)
+    return out
+
+
+def _launch_wechat() -> tuple[bool, str]:
+    if _wechat_running():
+        return True, "微信进程已在运行"
+    cands = _wechat_exe_candidates()
+    last = "未在常见安装目录找到 Weixin.exe / WeChat.exe"
+    for exe in cands:
+        try:
+            subprocess.Popen([str(exe)], cwd=str(exe.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, f"已启动微信：{exe}"
+        except Exception as exc:
+            last = f"启动 {exe} 失败：{exc}"
+    return False, last
+
+
+def cmd_auto(args) -> int:
+    """无人值守定时入口：确保后端在跑 → 确保系统代理指向本地 → 等视频号页面 → run 下载 → 等任务跑完 → 写日志。
+
+    任何一步不满足条件都会以明确退出码结束（3=页面未连接，4=后端不可用），不会假装成功。
+    """
+    home = get_home()
+    ensure_home(home)
+    t0 = time.time()
+    steps: list[dict] = []
+    lines: list[str] = []
+
+    def finish(code: int, error: str = "", extra: dict | None = None) -> int:
+        rec = {"ts": now_iso(), "dry_run": bool(args.dry_run), "ok": code == EXIT_OK, "exit": code, "error": error,
+               "seconds": round(time.time() - t0, 1), "steps": steps, "lines": lines}
+        if extra:
+            rec.update(extra)
+        _append_auto_log(home, rec)
+        return emit(args, chr(10).join(lines) or error or "完成", rec, code)
+
+    # 1) 后端
+    if api_alive(args.api_base):
+        steps.append({"step": "backend", "action": "already_running", "ok": True})
+        lines.append(f"后端：运行中（{args.api_base}）")
+    else:
+        ok, msg, payload = start_backend(home, args.api_base, True, args.wait_backend)
+        steps.append({"step": "backend", "action": "started" if ok else "start_failed", "ok": ok, "message": msg[-400:]})
+        if not ok:
+            lines.append("后端：原未运行且自动启动失败。" + msg[-300:])
+            return finish(EXIT_BACKEND, "backend_down")
+        lines.append("后端：原未运行，已自动启动（安全配置 config.safe.yaml）")
+
+    # 2) 系统代理
+    if args.no_proxy:
+        steps.append({"step": "proxy", "action": "skipped", "ok": True})
+    else:
+        ok, msg = ensure_local_proxy(home)
+        steps.append({"step": "proxy", "ok": ok, "message": msg})
+        lines.append("系统代理：" + msg)
+        if not ok:
+            return finish(EXIT_BACKEND, "proxy_set_failed")
+
+    # 3) 等视频号页面连接（等不到时，如果微信没开则尝试拉起微信再等一轮）
+    client = make_client(args)
+    wait_page = max(0.0, args.wait_page)
+    started_wait = time.time()
+    page_ok, last_err = False, ""
+
+    def _wait_page(seconds: float) -> bool:
+        nonlocal last_err
+        deadline = time.time() + seconds
+        while True:
+            try:
+                if page_status(client).get("available"):
+                    return True
+            except (MCPUnavailable, MCPToolError) as exc:
+                last_err = str(exc)
+            if time.time() >= deadline:
+                return False
+            time.sleep(3)
+
+    page_ok = _wait_page(wait_page)
+    woke = ""
+    if not page_ok and not args.no_wake_wechat and not _wechat_running():
+        ok_wake, woke = _launch_wechat()
+        steps.append({"step": "wake_wechat", "ok": ok_wake, "message": woke})
+        if ok_wake:
+            lines.append("微信未运行：" + woke + "，再等 " + str(int(wait_page)) + " 秒看页面能否连上…")
+            page_ok = _wait_page(wait_page)
+    steps.append({"step": "page", "ok": page_ok, "waited_seconds": round(time.time() - started_wait, 1), "last_error": last_err[:200]})
+    if not page_ok:
+        lines.append(f"视频号页面：等待 {int(time.time() - started_wait)} 秒仍未连接。")
+        if woke:
+            lines.append("  → 微信刚被自动启动，但视频号页面还没连上；请确认微信已登录并打开「视频号」页面。")
+        else:
+            lines.append("  → 请在电脑端微信里打开「视频号」页面（播放任意视频几秒），下次运行即可自动接上。")
+        return finish(EXIT_PAGE, "page_not_connected")
+    lines.append("视频号页面：已连接")
+
+    # 4) 检查并下载
+    run_argv = ["run", "--pages", str(args.pages), "--limit-per-account", str(args.limit_per_account)]
+    if args.account:
+        run_argv += ["--account", args.account]
+    if args.since_hours:
+        run_argv += ["--since-hours", str(args.since_hours)]
+    if args.replays:
+        run_argv.append("--replays")
+    if args.dry_run:
+        run_argv.append("--dry-run")
+    code, report, raw = _run_json(run_argv)
+    steps.append({"step": "run", "exit": code})
+    if not isinstance(report, dict):
+        lines.append("检查/创建下载任务失败：" + raw[-300:])
+        return finish(code or EXIT_ENV, "run_failed")
+
+    task_ids: list[str] = []
+    summary: list[dict] = []
+    for a in report.get("accounts", []):
+        entry = {"name": a.get("name"), "fetched": a.get("fetched", 0), "new": len(a.get("new") or []),
+                 "created": len(a.get("downloaded") or []), "failed": len(a.get("failed") or []), "baseline": bool(a.get("baseline"))}
+        summary.append(entry)
+        if a.get("baseline"):
+            lines.append(f"[{a['name']}] 首次接入：记下当前 {a.get('fetched', 0)} 条为基线（不下载历史）")
+            continue
+        if (a.get("errors") or []):
+            for err in a["errors"]:
+                lines.append(f"[{a['name']}] 提示：{str(err)[:160]}")
+        if not entry["new"] and not entry["created"] and not entry["failed"]:
+            lines.append(f"[{a['name']}] 无新作品（检查 {a.get('fetched', 0)} 条）")
+            continue
+        if args.dry_run:
+            lines.append(f"[{a['name']}] 发现 {entry['new']} 条新作品（dry-run，不下载）：")
+            for s in a.get("skipped") or []:
+                lines.append(f"    · {str(s.get('title', ''))[:70]}")
+            continue
+        skipped_existing = [d for d in (a.get("downloaded") or []) if d.get("already_skipped")]
+        created_list = [d for d in (a.get("downloaded") or []) if not d.get("already_skipped")]
+        entry["created"] = len(created_list)
+        entry["skipped_existing"] = len(skipped_existing)
+        parts = [f"新建下载任务 {len(created_list)} 条"]
+        if skipped_existing:
+            parts.append(f"本地已存在跳过 {len(skipped_existing)} 条")
+        if entry["failed"]:
+            parts.append(f"失败 {entry['failed']} 条")
+        lines.append(f"[{a['name']}] 新作品 {entry['new']} 条：" + "，".join(parts))
+        for d in created_list:
+            tid = d.get("task_id")
+            if tid is not None:
+                task_ids.append(str(tid))
+            lines.append(f"    · {str(d.get('title', ''))[:60]} → 任务 {tid if tid is not None else '（已排队）'}")
+        for d in skipped_existing:
+            lines.append(f"    · {str(d.get('title', ''))[:60]} → 本地已有文件，跳过")
+        for f in a.get("failed") or []:
+            lines.append(f"    ✗ {str(f.get('title', ''))[:60]}：{str(f.get('error', ''))[:120]}")
+
+    # 5) 等下载任务跑完（状态 5 才算真正下载完成）
+    task_results: list[dict] = []
+    if task_ids and not args.dry_run and args.wait_tasks > 0:
+        wanted = set(task_ids)
+        seen_status: dict[str, tuple] = {}
+        deadline = time.time() + args.wait_tasks
+        while time.time() < deadline:
+            try:
+                res = client.call("get_download_tasks", {"page": 1, "page_size": 50})
+                for t in _extract_tasks(res.get("data")):
+                    if not isinstance(t, dict):
+                        continue
+                    tid = _first(t, "id", "taskId", "task_id")
+                    if tid is not None:
+                        seen_status[str(tid)] = (t.get("status"), _first(t, "name", "title", "filename", "fileName") or "")
+            except (MCPUnavailable, MCPToolError):
+                pass
+            if all(seen_status.get(tid, (None,))[0] in (5, 6, 7) for tid in wanted):
+                break
+            time.sleep(4)
+        for tid in task_ids:
+            st, name = seen_status.get(tid, (None, ""))
+            task_results.append({"id": tid, "status": st, "status_text": _TASK_STATUS.get(st, "未出现在任务列表") if st is not None else "未出现在任务列表", "name": name})
+        for tr in task_results:
+            lines.append(f"    任务 #{tr['id']}：{tr['status_text']}" + (f" {str(tr['name'])[:50]}" if tr["name"] else ""))
+        steps.append({"step": "wait_tasks", "count": len(task_results), "done": sum(1 for t in task_results if t["status"] == 5)})
+
+    done_cnt = sum(1 for t in task_results if t["status"] == 5)
+    failed_tasks = [t for t in task_results if t["status"] in (6, 7)]
+    if args.dry_run:
+        lines.append("完成（dry-run）：未创建下载任务。")
+    elif not task_ids and not report.get("failed"):
+        if report.get("downloaded"):
+            lines.append(f"完成：{report['downloaded']} 条新作品本地已存在文件，后端已跳过（未新建任务）。")
+        else:
+            lines.append("完成：无新作品，未创建下载任务。")
+    else:
+        lines.append(f"完成：新建下载任务 {len(task_ids)} 个，已完成（状态 5）{done_cnt} 个" + (f"，失败/取消 {len(failed_tasks)} 个" if failed_tasks else "") + "。")
+        if task_ids and len(task_results) < len(task_ids):
+            lines.append("注意：部分任务创建后未拿到任务号，请用 autodl.py tasks 查看实际状态。")
+
+    final = code
+    if code == EXIT_OK and (report.get("failed") or failed_tasks):
+        final = EXIT_PARTIAL
+    extra = {"run_exit": code, "summary": summary, "task_ids": task_ids, "tasks": task_results,
+             "created": report.get("downloaded", 0), "failed_create": report.get("failed", 0), "baselined": report.get("baselined", 0)}
+    if final != EXIT_OK:
+        return finish(final, "partial_failure", extra)
+    return finish(EXIT_OK, "", extra)
+
+
 # --------------------------------------------------------------------------- argparse
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="autodl.py", description="视频号关注账号自动下载（基于 wx_channels_download 本地 API/MCP）")
@@ -990,6 +1376,24 @@ def build_parser() -> argparse.ArgumentParser:
     bs.set_defaults(func=cmd_backend)
     bsub.add_parser("stop", help="停止后端").set_defaults(func=cmd_backend)
     bsub.add_parser("status", help="后端运行状态").set_defaults(func=cmd_backend)
+
+    px = sub.add_parser("proxy", help="查看 / 切换 / 恢复系统代理（Windows WinINET）")
+    px.add_argument("proxy_action", choices=("show", "on", "off"), help="show=查看；on=指向本地 2023；off=恢复切换前的设置")
+    px.set_defaults(func=cmd_proxy)
+
+    au = sub.add_parser("auto", help="无人值守定时入口：自愈后端与系统代理 → 等视频号页面 → 下载新作品 → 等任务完成 → 写日志")
+    au.add_argument("--account", help="只处理某个账号（名称或 username）")
+    au.add_argument("--pages", type=int, default=2, help="每个账号拉取的列表页数（默认 2）")
+    au.add_argument("--limit-per-account", type=int, default=5, help="每个账号本次最多下载几条（默认 5）")
+    au.add_argument("--since-hours", type=float, default=0, help="只处理 N 小时内发布的作品（0=不限）")
+    au.add_argument("--replays", action="store_true", help="同时检查直播回放")
+    au.add_argument("--dry-run", action="store_true", help="只列出将下载的作品，不创建任务")
+    au.add_argument("--no-proxy", action="store_true", help="不检查/不改系统代理")
+    au.add_argument("--no-wake-wechat", action="store_true", help="页面等不到时不自动启动微信")
+    au.add_argument("--wait-backend", type=float, default=25, help="启动后端后等待 API 就绪的秒数")
+    au.add_argument("--wait-page", type=float, default=90, help="等待视频号页面连接的秒数（默认 90）")
+    au.add_argument("--wait-tasks", type=float, default=420, help="等待下载任务完成的秒数（默认 420；0=不等）")
+    au.set_defaults(func=cmd_auto)
     return p
 
 
